@@ -7,6 +7,8 @@ import os
 import subprocess
 import sys
 
+import utils.transport
+import utils.session
 ROOT = Path('/tmp/opencode/delta17-review')
 GEN = ROOT / 'crates/validate/observations/generate.py'
 SRC = ROOT / 'crates/validate/src'
