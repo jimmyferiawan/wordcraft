@@ -37,7 +37,7 @@ use std::rc::Rc;
 use std::sync::Arc;
 use std::sync::Mutex;
 
-use craft::host::{FileError, Files, PickId, PickRequest, Picked};
+use craft::host::{FileError, Files, PendingPick, PickId, PickRequest, Picked, WriteIntent};
 use craft::platform::browser_files::BrowserFiles;
 use craft::platform::open::IntakeSender;
 use craft::web_host::web::{FileData, Host, Message};
@@ -188,7 +188,7 @@ impl Bridge {
         let ctx_open = ctx.clone();
         self.host.listen(move |message| {
             if let Message::Open { name, data } = message
-                && let Some((clean_name, bytes)) = validate_open(&name, &data)
+                && let Some((clean_name, bytes)) = validate_open(name.as_deref().unwrap_or("document"), &data)
             {
                 *pending_open.borrow_mut() = Some((clean_name, bytes));
                 ctx_open.request_repaint();
@@ -306,16 +306,16 @@ impl Files for HostedFiles {
         }
     }
 
-    fn pick_pending(&self) -> bool {
-        self.inner.pick_pending()
+    fn pending_pick(&self) -> Option<PendingPick> {
+        self.inner.pending_pick()
     }
 
     fn read(&self, path: &Path) -> Result<Vec<u8>, FileError> {
         self.inner.read(path)
     }
 
-    fn write(&self, path: &Path, bytes: &[u8]) -> Result<(), FileError> {
-        self.inner.write(path, bytes)
+    fn write(&self, path: &Path, bytes: &[u8], intent: WriteIntent) -> Result<bool, FileError> {
+        self.inner.write(path, bytes, intent)
     }
 
     fn last_folder(&self, purpose: &str) -> Option<PathBuf> {
@@ -331,7 +331,7 @@ impl Files for HostedFiles {
         let answer = match sent {
             // A Save As or first Save makes the page hold the document as this file: the answer
             // names it, and the next Save posts the name with `save_as` false.
-            Ok(()) if request.save_as => Picked::Paths(vec![PathBuf::from(&name)]),
+            Ok(()) if request.save_as => Picked::Saved { path: PathBuf::from(&name), file_type: None },
             // An overwrite of the opened file, or a copy: the document's file stays as it is.
             Ok(()) => Picked::Downloaded(name),
             Err(error) => Picked::Failed(error),
