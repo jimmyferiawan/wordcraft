@@ -43,6 +43,7 @@ pub fn start() {
         // on the canvas (`host`). The host guards leaving the page, so this one doesn't.
         let bridge = crate::host::Bridge::detect(&canvas);
         let app_bridge = bridge.clone();
+        let canvas_for_host = canvas.clone();
         let dirty = Rc::new(Cell::new(false));
         let mut options = eframe::WebOptions::default();
         if query().contains("webgl")
@@ -121,11 +122,12 @@ pub fn start() {
                     let messages = Rc::new(RefCell::new(Vec::new()));
                     let mut services = services(&host, ctx.clone(), dirty, messages.clone(), intake);
                     if let Some(bridge) = &app_bridge {
-                        bridge.connect(&mut services, sender.clone());
+                        bridge.connect(&mut services, sender.clone(), ctx.clone(), &canvas_for_host);
                     }
                     let requests = crate::api::install(ctx.clone());
                     let mut app =
                         WordApp::new(session, services).with_host(host).with_settings(settings.clone()).with_control(ControlChannel::new(requests));
+                    app.ui_config = wordcraft_ui_egui::UiConfig::from_query_str(&query());
                     app.autosave = false;
                     app.tell_about_font_downloads();
                     // A region chosen in File › Options replaces the browser's for the first blank
@@ -134,21 +136,25 @@ pub fn start() {
                         let doc = app.session.blank_document();
                         app.session.set_document(doc);
                     }
-                    // No document to show: start on File › Home, as the desktop app does (#766).
-                    if !sample {
+                    // No document to show: start on File › Home, as the desktop app does (#766),
+                    // unless `lock_single_file` hides Backstage so a blank page stays visible.
+                    if !sample && !app.ui_config.lock_single_file {
                         app.start_screen();
                     }
                     // The host's name for the user signs this visit's work, but isn't stored as the
                     // browser's own preference, which a visit outside the host would restore.
                     let mut author = None;
-                    if app_bridge.is_some()
-                        && let Some(name) = query_param("author")
-                    {
+                    if let Some(name) = app.ui_config.author_name.clone() {
                         let own = app.session.author.clone();
-                        crate::host::Bridge::set_author(&mut app, &name);
-                        author = crate::prefs::HostAuthor::new(&app.session.author, &own);
+                        let initials = app.ui_config.author_initials.clone();
+                        crate::host::Bridge::set_author_and_initials(&mut app, &name, initials.as_deref());
+                        if app_bridge.is_some() {
+                            author = crate::prefs::HostAuthor::new(&app.session.author, &own);
+                        }
+                    } else if let Some(initials) = app.ui_config.author_initials.clone() {
+                        crate::host::Bridge::set_author_and_initials(&mut app, "", Some(&initials));
                     }
-                    Ok(Box::new(WebShell { app, sender, messages, settings, author }))
+                    Ok(Box::new(WebShell { app, sender, messages, settings, author, bridge: app_bridge, opening_now: None }))
                 }),
             )
             .await;
@@ -170,10 +176,6 @@ pub fn start() {
 
 fn query() -> String {
     web_sys::window().and_then(|w| w.location().search().ok()).unwrap_or_default()
-}
-
-fn query_param(key: &str) -> Option<String> {
-    web_sys::UrlSearchParams::new_with_str(&query()).ok()?.get(key)
 }
 
 /// A wake that asks `ctx` for a frame; callable from any task.
@@ -198,6 +200,8 @@ struct WebShell {
     settings: SharedSettings<Prefs>,
     /// Set when a host page named the user: its name is not kept in the stored preferences.
     author: Option<crate::prefs::HostAuthor>,
+    bridge: Option<crate::host::Bridge>,
+    opening_now: Option<(String, Arc<[u8]>)>,
 }
 
 impl eframe::App for WebShell {
@@ -205,11 +209,57 @@ impl eframe::App for WebShell {
     /// then ticks the settings store, which writes changed preferences to browser storage at once
     /// (a reload or closed tab never runs an exit path). The browser has no window-close path.
     fn logic(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
+        if let Some((name, bytes)) = self.opening_now.take() {
+            let file = DroppedFile { path: None, name, bytes: Some(bytes) };
+            self.sender.dropped(vec![file], DropTarget::Elsewhere);
+        } else if let Some(bridge) = &self.bridge
+            && let Some((name, bytes)) = bridge.take_pending_open()
+        {
+            self.opening_now = Some((name, bytes));
+            ctx.request_repaint();
+        }
+        if let Some(bridge) = &self.bridge {
+            for ev in bridge.take_events() {
+                match ev {
+                    crate::host::HostEvent::ConfigureUi(cfg) => {
+                        let name = cfg.author_name.clone();
+                        let initials = cfg.author_initials.clone();
+                        self.app.ui_config = cfg;
+                        if name.is_some() || initials.is_some() {
+                            crate::host::Bridge::set_author_and_initials(
+                                &mut self.app,
+                                name.as_deref().unwrap_or(""),
+                                initials.as_deref(),
+                            );
+                        }
+                    }
+                    crate::host::HostEvent::RequestSave => {
+                        let _ = self.app.run("file.save", serde_json::json!({}));
+                    }
+                    crate::host::HostEvent::Command { command, args } => {
+                        let _ = self.app.execute(&command, args);
+                    }
+                    crate::host::HostEvent::SetAuthor { name, initials } => {
+                        crate::host::Bridge::set_author_and_initials(&mut self.app, &name, initials.as_deref());
+                    }
+                    crate::host::HostEvent::SetVariables(mut payload) => {
+                        if let Some(obj) = payload.as_object_mut() {
+                            obj.entry("mark_clean").or_insert(serde_json::Value::Bool(true));
+                        }
+                        let _ = self.app.session.run("edit.setVariables", &payload);
+                        ctx.request_repaint();
+                    }
+                }
+            }
+        }
         let msgs = std::mem::take(&mut *self.messages.borrow_mut());
         for msg in msgs {
             self.app.status(msg);
         }
         self.app.logic(ctx);
+        if let Some(bridge) = &self.bridge {
+            bridge.sync_comments(&self.app);
+        }
         if let Some(author) = &self.author {
             author.keep_own_author(&self.settings);
         }
@@ -220,6 +270,10 @@ impl eframe::App for WebShell {
     /// byte reads into the intake (browsers can't read them synchronously); then hands the runtime's
     /// output to the app and gives the coming passes the app's input.
     fn raw_input_hook(&mut self, ctx: &egui::Context, raw: &mut egui::RawInput) {
+        if self.app.ui_config.lock_single_file {
+            raw.dropped_files.clear();
+            raw.hovered_files.clear();
+        }
         for f in std::mem::take(&mut raw.dropped_files) {
             let sender = self.sender.clone();
             wasm_bindgen_futures::spawn_local(async move {
@@ -240,6 +294,20 @@ impl eframe::App for WebShell {
     fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
         // No `embed::before_ui`: it fits and routes a native window, and the page's canvas is neither.
         self.app.ui(ui);
+        let loading = self.opening_now.as_ref().map(|(n, _)| n.clone()).or_else(|| self.bridge.as_ref()?.loading_name());
+        if let Some(name) = loading {
+            egui::Area::new(egui::Id::NULL.with("host_open_loading"))
+                .anchor(egui::Align2::CENTER_CENTER, egui::Vec2::ZERO)
+                .order(egui::Order::Foreground)
+                .show(ui.ctx(), |ui| {
+                    egui::Frame::popup(ui.style()).inner_margin(16.0).show(ui, |ui| {
+                        ui.horizontal(|ui| {
+                            ui.spinner();
+                            ui.label(format!("Opening {name}…"));
+                        });
+                    });
+                });
+        }
     }
 }
 

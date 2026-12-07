@@ -133,6 +133,9 @@ fn quick_access(app: &mut WordApp, ui: &mut Ui) -> Option<egui::Rect> {
     // The buttons are an inspected region, so the keytips badge them.
     inspect::record(ui, crate::keytips::qat_region(), |ui| {
         for id in &ids {
+            if !app.ui_config.is_action_enabled(id) {
+                continue;
+            }
             let enabled = qat_enabled(&ctx, app, id);
             // Tool glyphs: the old toolbar drew its icons at the standard icon side, not a small glyph.
             let mut button =

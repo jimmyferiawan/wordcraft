@@ -93,6 +93,8 @@ impl WordApp {
         WordApp {
             session,
             ui: super::prefs::Prefs { tab, backstage, backstage_page, nav_collapsed, ..super::prefs::Prefs::default() },
+            ui_config: super::UiConfig::default(),
+            host_opening: false,
             services,
             host: std::sync::Arc::new(craft::host::Host::builder(super::APP).i18n(i18n::catalogs()).lang(craft::i18n::Lang::EN).build()),
             settings: None,
@@ -347,6 +349,9 @@ impl WordApp {
         // draws, for itself.
         self.window_work(ctx);
         self.drain_inbox();
+        if self.ui_config.review_mode && self.has_document() && self.session.doc.settings.protection.as_deref() != Some("comments") {
+            self.session.doc.settings.protection = Some("comments".into());
+        }
         self.paste_arrived(ctx);
         // Focus hides the title bar's search box: a search left open there has no box to show it, and would keep
         // Escape from leaving Focus (#5398).

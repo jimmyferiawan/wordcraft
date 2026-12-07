@@ -160,6 +160,8 @@ pub fn specs() -> Vec<CommandSpec> {
         .pure(),
         CommandSpec::new("edit.replaceAll", "Replace All", "Home › Editing › Replace", replace_all)
             .params(r#"{"text": string, "with": string (^p ^t ^& ^c …; \\1 with wildcards; with regex also $1 ${n} ${name} $0 $$ \\1 \\n (paragraph mark) \\t), …options of edit.find}"#),
+        CommandSpec::new("edit.setVariables", "Set Template Variables", "Home › Editing", set_variables)
+            .params(r#"{"variables"?: {key: value}, "tables"?: {tableName: [{col: value}]}, "mark_clean"?: bool}"#),
         CommandSpec::new("edit.goto", "Go To", "Home › Editing › Find", goto)
             .key("Mod+Alt+G / F5")
             .params(r#"{"page"?: n, "pageBy"?: int (pages forward, negative back, from the caret's page), "bookmark"?: string (selects its text), "paragraph"?: n}; none opens Find and Replace on its Go To tab"#)
@@ -796,6 +798,136 @@ fn replace_all(s: &mut Session, v: &Value) -> CmdResult {
     }
     s.status = format!("All done. We made {n} replacements.");
     Ok(json!({"replaced": n}))
+}
+
+fn json_val_to_string(v: &Value) -> String {
+    match v {
+        Value::String(s) => s.clone(),
+        Value::Number(n) => n.to_string(),
+        Value::Bool(b) => b.to_string(),
+        Value::Null => String::new(),
+        other => other.to_string(),
+    }
+}
+
+fn replace_in_para(p: &mut wordcraft_doc::Paragraph, pairs: &[(String, String)]) -> usize {
+    let mut count = 0;
+    for (needle, with) in pairs {
+        if needle.is_empty() {
+            continue;
+        }
+        let mut search_from = 0;
+        while let Some(rel) = p.text[search_from..].find(needle) {
+            let pos = search_from + rel;
+            let end = pos + needle.len();
+            let props = p.props_of_char(pos).clone().without_symbol();
+            let _ = p.delete(pos, end);
+            let inserted = p.insert_text(pos, with, &props).unwrap_or(0);
+            search_from = pos + inserted;
+            count += 1;
+        }
+    }
+    count
+}
+
+fn replace_in_blocks(blocks: &mut wordcraft_doc::Blocks, pairs: &[(String, String)]) -> usize {
+    let mut count = 0;
+    for b in blocks.iter_mut() {
+        match std::sync::Arc::make_mut(b) {
+            wordcraft_doc::Block::Para(p) => count += replace_in_para(p, pairs),
+            wordcraft_doc::Block::Table(t) => {
+                for row in &mut t.rows {
+                    for cell in &mut row.cells {
+                        count += replace_in_blocks(&mut cell.blocks, pairs);
+                    }
+                }
+            }
+        }
+    }
+    count
+}
+
+fn row_contains_prefix(row: &wordcraft_doc::table::Row, prefix: &str) -> bool {
+    fn blocks_contain(blocks: &wordcraft_doc::Blocks, prefix: &str) -> bool {
+        for b in blocks {
+            match &**b {
+                wordcraft_doc::Block::Para(p) if p.text.contains(prefix) => return true,
+                wordcraft_doc::Block::Table(t) if t.rows.iter().any(|r| r.cells.iter().any(|c| blocks_contain(&c.blocks, prefix))) => return true,
+                _ => {}
+            }
+        }
+        false
+    }
+    row.cells.iter().any(|c| blocks_contain(&c.blocks, prefix))
+}
+
+fn apply_tables_in_blocks(blocks: &mut wordcraft_doc::Blocks, tables: &[(String, Vec<serde_json::Map<String, Value>>)]) -> usize {
+    let mut count = 0;
+    for b in blocks.iter_mut() {
+        if let wordcraft_doc::Block::Table(t) = std::sync::Arc::make_mut(b) {
+            let mut r = 0;
+            while r < t.rows.len() {
+                for cell in &mut t.rows[r].cells {
+                    count += apply_tables_in_blocks(&mut cell.blocks, tables);
+                }
+                let matched = tables.iter().find(|(name, _)| row_contains_prefix(&t.rows[r], &format!("{{{{{name}.")));
+                if let Some((name, rows_data)) = matched {
+                    let template = t.rows.remove(r);
+                    if rows_data.is_empty() {
+                        continue;
+                    }
+                    let mut expanded = Vec::with_capacity(rows_data.len());
+                    for row_obj in rows_data {
+                        let mut cloned = template.clone();
+                        let pairs: Vec<(String, String)> = row_obj
+                            .iter()
+                            .map(|(col, val)| (format!("{{{{{name}.{col}}}}}"), json_val_to_string(val)))
+                            .collect();
+                        for cell in &mut cloned.cells {
+                            count += replace_in_blocks(&mut cell.blocks, &pairs);
+                        }
+                        expanded.push(cloned);
+                    }
+                    let added = expanded.len();
+                    t.rows.splice(r..r, expanded);
+                    r += added;
+                } else {
+                    r += 1;
+                }
+            }
+        }
+    }
+    count
+}
+
+fn set_variables(s: &mut Session, v: &Value) -> CmdResult {
+    let mut pairs = Vec::new();
+    if let Some(vars) = v.get("variables").and_then(Value::as_object) {
+        for (k, val) in vars {
+            let needle = if k.contains('{') || k.contains('[') { k.clone() } else { format!("{{{{{k}}}}}") };
+            pairs.push((needle, json_val_to_string(val)));
+        }
+    }
+    let mut tables = Vec::new();
+    if let Some(tbls) = v.get("tables").and_then(Value::as_object) {
+        for (name, arr_val) in tbls {
+            if let Some(arr) = arr_val.as_array() {
+                let rows: Vec<serde_json::Map<String, Value>> = arr.iter().filter_map(|x| x.as_object().cloned()).collect();
+                tables.push((name.clone(), rows));
+            }
+        }
+    }
+    let mut replaced = 0usize;
+    if !tables.is_empty() {
+        replaced += apply_tables_in_blocks(&mut s.doc.body, &tables);
+    }
+    if !pairs.is_empty() {
+        replaced += replace_in_blocks(&mut s.doc.body, &pairs);
+    }
+    if v.get("mark_clean").and_then(Value::as_bool).unwrap_or(false) {
+        s.dirty = false;
+    }
+    Ok(json!({"replaced": replaced}))
 }
 
 fn goto(s: &mut Session, v: &Value) -> CmdResult {

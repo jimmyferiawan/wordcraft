@@ -632,8 +632,13 @@ impl WordApp {
         let Some(intake) = self.services.intake.as_ref() else { return };
         for item in intake.take() {
             match item {
-                Intake::Dropped { files, target } => self.open_dropped(&files, target),
+                Intake::Dropped { files, target } => {
+                    self.host_opening = true;
+                    self.open_dropped(&files, target);
+                    self.host_opening = false;
+                }
                 Intake::Open(paths) => {
+                    self.host_opening = true;
                     for p in paths {
                         // A path that is not Unicode cannot be passed on as text: skipped.
                         if let Some(path) = p.to_str()
@@ -644,6 +649,7 @@ impl WordApp {
                         // Backstage hides the status bar; leave it so a failure shows.
                         self.ui.backstage = false;
                     }
+                    self.host_opening = false;
                 }
                 // `logic_pass` closes the root window once `quit_requested` is set.
                 Intake::Quit => {

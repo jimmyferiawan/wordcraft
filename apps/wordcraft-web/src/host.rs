@@ -39,9 +39,11 @@ use std::sync::Mutex;
 
 use craft::host::{FileError, Files, PickId, PickRequest, Picked};
 use craft::platform::browser_files::BrowserFiles;
-use craft::platform::open::{DropTarget, DroppedFile, IntakeSender};
+use craft::platform::open::IntakeSender;
 use craft::web_host::web::{FileData, Host, Message};
-use wordcraft_ui_egui::{Services, WordApp};
+use wasm_bindgen::JsCast;
+use wasm_bindgen::closure::Closure;
+use wordcraft_ui_egui::{Services, UiConfig, WordApp};
 
 /// The app id in the host messages (`wordcraft:ready`).
 const APP: &str = "wordcraft";
@@ -61,9 +63,21 @@ thread_local! {
     static BRIDGE: RefCell<Option<Bridge>> = const { RefCell::new(None) };
 }
 
+pub enum HostEvent {
+    ConfigureUi(UiConfig),
+    RequestSave,
+    Command { command: String, args: serde_json::Value },
+    SetAuthor { name: String, initials: Option<String> },
+    SetVariables(serde_json::Value),
+}
+
 #[derive(Clone)]
 pub struct Bridge {
     host: Rc<Host>,
+    queue: Rc<RefCell<Vec<HostEvent>>>,
+    pending_open: Rc<RefCell<Option<(String, Arc<[u8]>)>>>,
+    canvas: web_sys::HtmlCanvasElement,
+    comment_tracker: Rc<RefCell<Option<(u64, usize, Option<(usize, i64)>)>>>,
 }
 
 impl Bridge {
@@ -71,24 +85,86 @@ impl Bridge {
     /// `data-host="page"` on the canvas, an unframed `?host=parent` page (it stays the normal app
     /// with downloads), or a parent on another origin.
     pub fn detect(canvas: &web_sys::HtmlCanvasElement) -> Option<Self> {
-        Some(Self { host: Rc::new(Host::connect(APP, canvas)?) })
+        Some(Self {
+            host: Rc::new(Host::connect(APP, canvas)?),
+            queue: Rc::new(RefCell::new(Vec::new())),
+            pending_open: Rc::new(RefCell::new(None)),
+            canvas: canvas.clone(),
+            comment_tracker: Rc::new(RefCell::new(None)),
+        })
+    }
+
+    pub fn sync_comments(&self, app: &WordApp) {
+        let doc_id = app.session.document_id();
+        let total = app.session.doc.comments.len();
+        let mut tracker = self.comment_tracker.borrow_mut();
+        let state = match *tracker {
+            Some((id, base, last)) if id == doc_id => (id, base, last),
+            _ => (doc_id, total, None),
+        };
+        let added = total as i64 - state.1 as i64;
+        if state.2 != Some((total, added)) {
+            *tracker = Some((doc_id, state.1, Some((total, added))));
+            let payload = serde_json::json!({
+                "type": "wordcraft:comments-changed",
+                "totalComments": total,
+                "addedComments": added,
+            });
+            if let Ok(s) = serde_json::to_string(&payload)
+                && let Ok(val) = js_sys::JSON::parse(&s)
+            {
+                if let Some(window) = web_sys::window()
+                    && let Ok(Some(parent)) = window.parent()
+                    && !std::ptr::eq(&window, &parent)
+                    && let Ok(origin) = window.location().origin()
+                {
+                    let _ = parent.post_message(&val, &origin);
+                } else {
+                    let init = web_sys::CustomEventInit::new();
+                    init.set_detail(&val);
+                    if let Ok(ev) = web_sys::CustomEvent::new_with_event_init_dict("wordcraft:comments-changed", &init) {
+                        let _ = self.canvas.dispatch_event(&ev);
+                    }
+                }
+            }
+        } else {
+            *tracker = Some(state);
+        }
+    }
+
+    pub fn take_pending_open(&self) -> Option<(String, Arc<[u8]>)> {
+        self.pending_open.borrow_mut().take()
+    }
+
+    pub fn loading_name(&self) -> Option<String> {
+        self.pending_open.borrow().as_ref().map(|(n, _)| n.clone())
     }
 
     /// Report unsaved changes to the host page, hear the files it sends, and let [`HostedFiles`]
     /// hand it the saves.
-    pub fn connect(&self, services: &mut Services, intake: IntakeSender) {
-        self.listen(intake);
+    pub fn connect(&self, services: &mut Services, intake: IntakeSender, ctx: egui::Context, canvas: &web_sys::HtmlCanvasElement) {
+        self.listen(intake, ctx, canvas);
         BRIDGE.with(|b| *b.borrow_mut() = Some(self.clone()));
         // The crate does not repeat a state it already reported.
         let host = self.host.clone();
         services.on_dirty = Some(Box::new(move |dirty: bool| host.post_dirty(dirty)));
     }
 
-    /// `?author=`: the host's name for the user signs comments and tracked changes.
-    pub fn set_author(app: &mut WordApp, author: &str) {
+    pub fn take_events(&self) -> Vec<HostEvent> {
+        std::mem::take(&mut *self.queue.borrow_mut())
+    }
+
+    /// `?author=` & `?initials=`: the host's name for the user signs comments and tracked changes.
+    pub fn set_author_and_initials(app: &mut WordApp, author: &str, initials: Option<&str>) {
         let author: String = author.trim().chars().take(MAX_AUTHOR_CHARS).collect();
         if !author.is_empty() {
             app.session.author = author;
+        }
+        if let Some(init) = initials {
+            let init: String = init.trim().chars().take(9).collect();
+            if !init.is_empty() {
+                app.session.initials = init;
+            }
         }
     }
 
@@ -106,13 +182,77 @@ impl Bridge {
         self.host.post_save(&name, bytes, None, save_as)
     }
 
-    /// Hear `wordcraft:open` and queue the file like a dropped one.
-    fn listen(&self, intake: IntakeSender) {
+    /// Hear `wordcraft:open` and extended host control messages.
+    fn listen(&self, _intake: IntakeSender, ctx: egui::Context, canvas: &web_sys::HtmlCanvasElement) {
+        let pending_open = self.pending_open.clone();
+        let ctx_open = ctx.clone();
         self.host.listen(move |message| {
-            if let Message::Open { name, data } = message {
-                deliver_open(&intake, &name, &data);
+            if let Message::Open { name, data } = message
+                && let Some((clean_name, bytes)) = validate_open(&name, &data)
+            {
+                *pending_open.borrow_mut() = Some((clean_name, bytes));
+                ctx_open.request_repaint();
             }
         });
+        let Some(window) = web_sys::window() else { return };
+        let expected_origin = window.location().origin().unwrap_or_default();
+        let queue = self.queue.clone();
+        let ctx_msg = ctx.clone();
+        let on_message = Closure::<dyn FnMut(web_sys::MessageEvent)>::new(move |ev: web_sys::MessageEvent| {
+            if ev.origin() != expected_origin {
+                return;
+            }
+            let Ok(json_str) = js_sys::JSON::stringify(&ev.data()) else { return };
+            let Some(s) = json_str.as_string() else { return };
+            let Ok(val) = serde_json::from_str::<serde_json::Value>(&s) else { return };
+            if let Some(kind) = val.get("type").and_then(|v| v.as_str())
+                && let Some(event) = parse_host_event(kind, &val)
+            {
+                queue.borrow_mut().push(event);
+                ctx_msg.request_repaint();
+            }
+        });
+        let _ = window.add_event_listener_with_callback("message", on_message.as_ref().unchecked_ref());
+        on_message.forget();
+
+        for kind in ["wordcraft:configure-ui", "wordcraft:request-save", "wordcraft:command", "wordcraft:set-author", "wordcraft:set-variables"] {
+            let queue = self.queue.clone();
+            let ctx_ev = ctx.clone();
+            let k = kind.to_string();
+            let cb = Closure::<dyn FnMut(web_sys::CustomEvent)>::new(move |ev: web_sys::CustomEvent| {
+                let Ok(json_str) = js_sys::JSON::stringify(&ev.detail()) else { return };
+                let val = json_str.as_string().and_then(|s| serde_json::from_str::<serde_json::Value>(&s).ok()).unwrap_or_default();
+                if let Some(event) = parse_host_event(&k, &val) {
+                    queue.borrow_mut().push(event);
+                    ctx_ev.request_repaint();
+                }
+            });
+            let _ = canvas.add_event_listener_with_callback(kind, cb.as_ref().unchecked_ref());
+            cb.forget();
+        }
+    }
+}
+
+fn parse_host_event(kind: &str, val: &serde_json::Value) -> Option<HostEvent> {
+    match kind {
+        "wordcraft:configure-ui" => {
+            let cfg_val = val.get("config").unwrap_or(val);
+            let cfg = serde_json::from_value::<UiConfig>(cfg_val.clone()).ok()?;
+            Some(HostEvent::ConfigureUi(cfg))
+        }
+        "wordcraft:request-save" => Some(HostEvent::RequestSave),
+        "wordcraft:command" => {
+            let command = val.get("command").and_then(|v| v.as_str())?.to_string();
+            let args = val.get("args").cloned().unwrap_or_else(|| serde_json::json!({}));
+            Some(HostEvent::Command { command, args })
+        }
+        "wordcraft:set-author" => {
+            let name = val.get("name").and_then(|v| v.as_str()).unwrap_or("").to_string();
+            let initials = val.get("initials").and_then(|v| v.as_str()).map(str::to_string);
+            Some(HostEvent::SetAuthor { name, initials })
+        }
+        "wordcraft:set-variables" => Some(HostEvent::SetVariables(val.clone())),
+        _ => None,
     }
 }
 
@@ -120,18 +260,17 @@ impl Bridge {
 /// is untrusted input: an oversized one is refused before it is copied into the app's memory (the
 /// data's own length, not the host's claim). The crate has cleaned the name (and cut it to 255
 /// characters); a blank one comes as `document` and becomes `Document.docx`.
-fn deliver_open(intake: &IntakeSender, name: &str, data: &FileData) {
+fn validate_open(name: &str, data: &FileData) -> Option<(String, Arc<[u8]>)> {
     let name = if name == "document" { DEFAULT_NAME } else { name }.to_string();
     let FileData::Bytes(array) = data else {
         log::warn!("host file {name} came as a File; WordCraft reads bytes only; not opened");
-        return;
+        return None;
     };
     if data.size() > MAX_OPEN_BYTES as f64 {
         log::warn!("host file is {} bytes, over the {} MiB host open limit; not opened", data.size(), MAX_OPEN_BYTES >> 20);
-        return;
+        return None;
     }
-    let file = DroppedFile { path: None, name, bytes: Some(Arc::from(array.to_vec())) };
-    intake.dropped(vec![file], DropTarget::Elsewhere);
+    Some((name, Arc::from(array.to_vec())))
 }
 
 /// The files of a hosted page: reads go to the browser's files, but a save goes to the host page,

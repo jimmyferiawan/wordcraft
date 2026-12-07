@@ -76,32 +76,41 @@ impl WordApp {
     /// shell's regions; a window another command swapped in mid-draw returns none.
     pub(super) fn paint_window(&mut self, ui: &mut egui::Ui) -> ShellRegions {
         crate::announce::expose(self, ui.ctx());
+        if self.ui_config.hide_file_tab || self.ui_config.lock_single_file {
+            self.ui.backstage = false;
+        }
         let window = self.windows.shown();
         let stale = |app: &WordApp| app.windows.shown() != window;
         let mode = self.screen_mode();
         let dropped = self.ribbon_dropped;
         let key = self.windows.window_key();
-        let shell = AppShell::new(key)
+        let mut shell = AppShell::new(key)
             .mode_set(ScreenModeSet::Document)
             .screen_mode(Bind::given(mode))
             .dropped(Bind::given(dropped))
             .window_title(self.window_title())
-            .page(self.ui.backstage, crate::backstage::scope(), crate::backstage::show)
-            .title_bar(chrome::title_bar::show)
-            .top(Slot::new("screenBar").screen_bar(), chrome::screen_bar::show)
-            // The ribbon is a tab strip over a group row: its slots are as tall as it is and stack it. A slot of the
-            // default size is one options bar high and lays its content in one line, which put the groups beside the
-            // tabs and collapsed every one of them.
-            .top(Slot::new("ribbonDrop").drops().size(SlotSize::Content), |ui, _cx, app: &mut WordApp| {
-                if !stale(app) {
-                    ribbon_slot(app, ui);
-                }
-            })
-            .top(Slot::new("ribbon").size(SlotSize::Content), |ui, _cx, app: &mut WordApp| {
-                if !stale(app) {
-                    ribbon_slot(app, ui);
-                }
-            })
+            .page(self.ui.backstage, crate::backstage::scope(), crate::backstage::show);
+        if !self.ui_config.hide_titlebar && !self.ui_config.review_mode {
+            shell = shell.title_bar(chrome::title_bar::show);
+        }
+        shell = shell.top(Slot::new("screenBar").screen_bar(), chrome::screen_bar::show);
+        if !self.ui_config.hide_ribbon && !self.ui_config.review_mode {
+            shell = shell
+                // The ribbon is a tab strip over a group row: its slots are as tall as it is and stack it. A slot of the
+                // default size is one options bar high and lays its content in one line, which put the groups beside the
+                // tabs and collapsed every one of them.
+                .top(Slot::new("ribbonDrop").drops().size(SlotSize::Content), |ui, _cx, app: &mut WordApp| {
+                    if !stale(app) {
+                        ribbon_slot(app, ui);
+                    }
+                })
+                .top(Slot::new("ribbon").size(SlotSize::Content), |ui, _cx, app: &mut WordApp| {
+                    if !stale(app) {
+                        ribbon_slot(app, ui);
+                    }
+                });
+        }
+        let shell = shell
             // As tall as the bar: a failure's line under the message puts Install below the first line, and a slot of
             // the default size (one options bar high) clips it, so a press on it reached nothing.
             .top(Slot::new("languagePack").size(SlotSize::Content).visible(language_packs::bar_offer(self)), language_packs::pack_bar)

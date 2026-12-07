@@ -428,6 +428,7 @@ pub(crate) fn show(ui: &mut Ui, app: &mut WordApp, ribbon: &RibbonOutput<String>
     // PLAN: assumed `RibbonOutput::tab_ids: Vec<(T, egui::Id)>` (ribbon-w3, S-L361).
     let tabs: Vec<(Label, &str, egui::Id)> = badge_tabs(app)
         .into_iter()
+        .filter(|t| app.ui_config.is_tab_visible(t))
         .filter_map(|t| ribbon.tab_ids.iter().find(|(name, _)| name == t).map(|(_, id)| (Label::from(t), tab_letter(t), *id)))
         .collect();
 

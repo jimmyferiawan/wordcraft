@@ -113,9 +113,15 @@ pub fn show(app: &mut WordApp, ui: &mut Ui) -> RibbonOutput<String> {
     // contextual ones (the Outlining tab right after File). A contextual tab (Table, Picture
     // Format) may be stored while the selection moved away, and a tab may have been hidden.
     let user_tabs = app.session.ribbon.tabs().into_owned();
-    let mut names: Vec<(String, bool)> = vec![("File".to_string(), false)];
-    names.extend(user_tabs.iter().filter(|e| !e.hidden).map(|e| (e.name.clone(), e.custom)));
+    let mut names: Vec<(String, bool)> = Vec::new();
+    if app.ui_config.is_tab_visible("File") {
+        names.push(("File".to_string(), false));
+    }
+    names.extend(user_tabs.iter().filter(|e| !e.hidden && app.ui_config.is_tab_visible(&e.name)).map(|e| (e.name.clone(), e.custom)));
     for ct in contextual_tabs(&app.session) {
+        if !app.ui_config.is_tab_visible(ct) {
+            continue;
+        }
         if ct == "Outlining" {
             names.insert(1.min(names.len()), (ct.to_string(), false));
         } else if !names.iter().any(|(n, _)| n == ct) {
@@ -149,19 +155,26 @@ pub fn show(app: &mut WordApp, ui: &mut Ui) -> RibbonOutput<String> {
         Entry::new(CommandRef::with_params("review.trackChanges", json!({"value": true})), tl!("Reviewing — edits become suggestions").to_string())
             .checked(track),
     ];
-    let ends = [
-        // The strip lays these out start to end, so Share, the old strip's outermost button, comes last. As the old
-        // strip drew them: Comments and Editing outlined, Share a filled accent button.
-        StripEnd::command(tl!("Comments").to_string(), IconSpec::svg(IconId::new("comment")), CommandRef::new("view.commentsPane"))
-            .variant(Variant::SECONDARY),
-        StripEnd::menu(editing_label.to_string(), IconSpec::svg(IconId::new("wordcraft.pencil")), &modes).variant(Variant::SECONDARY),
-        StripEnd::command(
-            tl!("Share").to_string(),
-            IconSpec::svg(IconId::new("share")),
-            CommandRef::with_params("ui.backstage", json!({"value": true, "page": "export"})),
-        )
-        .variant(Variant::PRIMARY),
-    ];
+    let mut ends = Vec::new();
+    if app.ui_config.is_action_enabled("view.commentsPane") {
+        ends.push(
+            StripEnd::command(tl!("Comments").to_string(), IconSpec::svg(IconId::new("comment")), CommandRef::new("view.commentsPane"))
+                .variant(Variant::SECONDARY),
+        );
+    }
+    if app.ui_config.is_action_enabled("review.trackChanges") {
+        ends.push(StripEnd::menu(editing_label.to_string(), IconSpec::svg(IconId::new("wordcraft.pencil")), &modes).variant(Variant::SECONDARY));
+    }
+    if app.ui_config.is_action_enabled("file.share") && app.ui_config.is_tab_visible("File") {
+        ends.push(
+            StripEnd::command(
+                tl!("Share").to_string(),
+                IconSpec::svg(IconId::new("share")),
+                CommandRef::with_params("ui.backstage", json!({"value": true, "page": "export"})),
+            )
+            .variant(Variant::PRIMARY),
+        );
+    }
     // The context menu's body captures these, never `app`, which the row body borrows.
     let qat: Vec<String> = app.session.ribbon.qat().into_iter().map(str::to_string).collect();
     let qat_shown = app.ui.quick_access_toolbar;

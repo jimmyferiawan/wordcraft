@@ -38,6 +38,8 @@ pub mod content_controls;
 pub mod control;
 pub mod credits;
 pub mod crop;
+pub mod ui_config;
+pub use ui_config::UiConfig;
 pub mod dialogs;
 pub mod documents;
 pub mod equation_tab;
@@ -379,6 +381,8 @@ pub(crate) fn migrate_units(v: &mut Value) {
 pub struct WordApp {
     pub session: Session,
     pub ui: prefs::Prefs,
+    pub ui_config: UiConfig,
+    pub(crate) host_opening: bool,
     pub services: Services,
     /// The app's host: files, jobs, settings sections and the language, shared with the framework.
     pub(crate) host: std::sync::Arc<craft::host::Host>,

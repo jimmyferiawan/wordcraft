@@ -112,6 +112,9 @@ impl WordApp {
     /// Run a command for a script or an agent (control channel, MCP bridge): never asks first.
     /// UI-level commands (`ui.*`) are handled here, the rest by the engine.
     pub fn execute(&mut self, id: &str, params: Value) -> Result<Value, String> {
+        if !self.ui_config.is_action_enabled(id) && !(self.host_opening && id == "file.open") {
+            return Err(format!("command '{id}' is disabled by UiConfig"));
+        }
         self.clear_command_targets(id);
         if let Some(error) = self.document_required_error(id) {
             return Err(error);
@@ -235,6 +238,15 @@ impl WordApp {
         } else {
             self.session.run(id, &params).map_err(|e| e.to_string())
         };
+        if id == "review.newComment"
+            && self.ui_config.review_mode
+            && let Ok(val) = &r
+        {
+            self.session.view.comments_pane = false;
+            if let Some(cid) = val.get("id").and_then(Value::as_u64).and_then(|n| u32::try_from(n).ok()) {
+                crate::canvas::select_balloon(self, cid);
+            }
+        }
         if self.session.ime_body_epoch() != body_epoch {
             self.canvas.ime_interrupted_preedit |= composing_before;
             // The body (or the whole document) was replaced under the same id — setText, a
@@ -562,6 +574,9 @@ impl WordApp {
             }
             "ui.tab" => {
                 let tab = s("tab").unwrap_or("Home").to_string();
+                if !self.ui_config.is_tab_visible(&tab) {
+                    return Some(Ok(json!({"tab": self.ui.tab})));
+                }
                 if tab == "File" {
                     self.ui.backstage = true;
                 } else {
@@ -571,6 +586,10 @@ impl WordApp {
                 json!({"tab": self.ui.tab})
             }
             "ui.backstage" => {
+                if self.ui_config.hide_file_tab || self.ui_config.lock_single_file {
+                    self.ui.backstage = false;
+                    return Some(Ok(json!({"backstage": false})));
+                }
                 self.ui.backstage = p.get("value").and_then(Value::as_bool).unwrap_or(!self.ui.backstage);
                 if let Some(pg) = s("page") {
                     self.ui.backstage_page = pg.into();
