@@ -209,12 +209,15 @@ impl eframe::App for WebShell {
     /// then ticks the settings store, which writes changed preferences to browser storage at once
     /// (a reload or closed tab never runs an exit path). The browser has no window-close path.
     fn logic(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
+        let mut opened_name: Option<String> = None;
         if let Some((name, bytes)) = self.opening_now.take() {
+            opened_name = Some(name.clone());
             let file = DroppedFile { path: None, name, bytes: Some(bytes) };
             self.sender.dropped(vec![file]);
         } else if let Some(bridge) = &self.bridge
             && let Some((name, bytes)) = bridge.take_pending_open()
         {
+            bridge.post_json("wordcraft:opening", &serde_json::json!({ "type": "wordcraft:opening", "name": name }));
             self.opening_now = Some((name, bytes));
             ctx.request_repaint();
         }
@@ -258,6 +261,9 @@ impl eframe::App for WebShell {
         }
         self.app.logic(ctx);
         if let Some(bridge) = &self.bridge {
+            if let Some(name) = opened_name {
+                bridge.post_json("wordcraft:opened", &serde_json::json!({ "type": "wordcraft:opened", "name": name }));
+            }
             bridge.sync_comments(&self.app);
         }
         if let Some(author) = &self.author {

@@ -848,23 +848,24 @@ impl WordApp {
     fn open_dropped_file(&mut self, file: &DroppedFile, placed_picture: &mut bool) -> Result<Value, String> {
         let name = file.path.as_ref().map(|p| p.to_string_lossy().to_string()).unwrap_or_else(|| file.name.clone());
         let lower = name.to_ascii_lowercase();
-        let data = file.bytes.as_ref().map(|b| wordcraft_engine::cmd::insert::base64_encode(b.as_ref()));
         let img = file_dialogs::is_picture_name(&name);
         // Any recipient file ends the pending picker request, so a later .txt drop opens normally.
         let asked = std::mem::take(&mut self.recipient_list_pending);
         let list = lower.ends_with(".csv") || lower.ends_with(".tsv") || (lower.ends_with(".txt") && asked);
         let sheet = wordcraft_engine::cmd::mailings::is_spreadsheet_name(&lower);
+        let is_font = wordcraft_fonts::is_font_file_name(&lower);
         self.recipient_list_pending = asked && !list && !sheet;
+        let encode_data = || file.bytes.as_ref().map(|b| wordcraft_engine::cmd::insert::base64_encode(b.as_ref()));
         let with_data = |mut p: Value| {
-            if let Some(d) = &data {
+            if let Some(d) = encode_data() {
                 p["data"] = json!(d);
             }
             p
         };
         let r = if sheet {
             self.load_recipients(with_data(json!({"path": name})))
-        } else if wordcraft_fonts::is_font_file_name(&lower) {
-            match &data {
+        } else if is_font {
+            match encode_data() {
                 Some(d) => self.run("font.add", json!({"name": name, "data": d})),
                 None => self.run("font.add", json!({"path": name})),
             }
@@ -875,13 +876,25 @@ impl WordApp {
             }
         } else if img {
             self.caret_after_placed_picture(*placed_picture);
-            let r = match &data {
+            let r = match encode_data() {
                 Some(d) => self.insert_or_change_picture(json!({"data": d})),
                 None => self.run("insert.picture", json!({"path": name})),
             };
             *placed_picture = Self::placed_in_text(&r);
             r
-        } else if data.is_some() {
+        } else if self.ui_config.fast_binary_open
+            && let Some(bytes) = &file.bytes
+        {
+            if !self.ui_config.is_action_enabled("file.open") && !self.host_opening {
+                Err("command 'file.open' is disabled by UiConfig".to_string())
+            } else {
+                let res = wordcraft_engine::cmd::file::open_bytes(&mut self.session, &name, bytes.as_ref()).map_err(|e| e.to_string());
+                if res.is_ok() {
+                    self.sync_document();
+                }
+                res
+            }
+        } else if file.bytes.is_some() {
             self.run("file.open", with_data(json!({"path": name})))
         } else {
             self.open_file(&name, None)

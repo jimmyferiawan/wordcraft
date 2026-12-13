@@ -244,6 +244,44 @@ pub(crate) fn normal_document(s: &Session) -> Document {
 /// Open a document, using the saved proofing default only for plain text and Markdown. A file
 /// that is already open becomes the active document instead (`"alreadyOpen": true`). The file
 /// replaces an untouched blank document; otherwise it opens beside the open documents.
+/// Open a document directly from raw bytes without Base64/JSON serialization overhead.
+pub fn open_bytes(s: &mut Session, path: &str, bytes: &[u8]) -> CmdResult {
+    let (mut doc, encrypted) = if bytes.is_empty() {
+        (normal_document(s), false)
+    } else {
+        crate::io::open_bytes_in(path, bytes, None, &s.region()).map_err(CmdError::Failed)?
+    };
+    let ext = std::path::Path::new(path).extension().and_then(std::ffi::OsStr::to_str).unwrap_or("").to_ascii_lowercase();
+    if let Some(lang) = s.prefs.default_language.as_ref().or(s.editing_lang.as_ref())
+        && matches!(ext.as_str(), "txt" | "text" | "md" | "markdown")
+    {
+        Arc::make_mut(&mut doc.styles).default_chr.lang = Some(lang.clone());
+    }
+    match s.used_because() {
+        None => s.set_document(doc),
+        Some(why) => {
+            log::info!("file.open: opened beside document {}, not in its place: {why}", s.document_id());
+            s.add_opened_document(doc);
+        }
+    }
+    if let Some(z) = s.doc.settings.zoom {
+        super::view::restore_zoom(s, z);
+    }
+    s.path = Some(path.into());
+    s.disk_stamp = None;
+    if super::md_source::is_markdown_file(std::path::Path::new(path)) {
+        s.md_file = super::md_source::FileText::from_bytes(bytes);
+    }
+    Ok(json!({
+        "path": path,
+        "paragraphs": s.doc.paragraph_count(),
+        "words": s.doc.word_count(),
+        "encrypted": encrypted,
+        "alreadyOpen": false,
+        "id": s.document_id()
+    }))
+}
+
 fn open(s: &mut Session, v: &Value) -> CmdResult {
     let Some(path) = p::str(v, "path") else {
         s.push_ui_request(json!({"open": "openFile"}));

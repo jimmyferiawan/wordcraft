@@ -16,6 +16,7 @@ pub struct UiConfig {
     pub hide_titlebar: bool,
     pub hide_file_tab: bool,
     pub hide_ribbon: bool,
+    pub fast_binary_open: bool,
     pub hidden_tabs: HashSet<String>,
     pub hidden_actions: HashSet<String>,
     pub blocked_shortcuts: HashSet<String>,
@@ -34,6 +35,7 @@ impl Default for UiConfig {
             hide_titlebar: false,
             hide_file_tab: false,
             hide_ribbon: false,
+            fast_binary_open: false,
             hidden_tabs: HashSet::new(),
             hidden_actions: HashSet::new(),
             blocked_shortcuts: HashSet::new(),
@@ -66,6 +68,7 @@ impl UiConfig {
                 "hide_titlebar" => cfg.hide_titlebar = parse_bool(&val).unwrap_or(true),
                 "hide_file_tab" => cfg.hide_file_tab = parse_bool(&val).unwrap_or(true),
                 "hide_ribbon" => cfg.hide_ribbon = parse_bool(&val).unwrap_or(true),
+                "fast_binary_open" => cfg.fast_binary_open = parse_bool(&val).unwrap_or(true),
                 "hide_tabs" | "hidden_tabs" => {
                     for tab in val.split(',').map(|s| s.trim().to_ascii_lowercase()).filter(|s| !s.is_empty()) {
                         if tab == "file" {

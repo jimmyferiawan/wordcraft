@@ -217,12 +217,19 @@ pub fn open_bytes_in(name: &str, bytes: &[u8], password: Option<&str>, region: &
 /// installed then lays out and exports with it instead of a fallback. Faces already available
 /// stay as they are.
 fn load_embedded_fonts(doc: &Document) {
-    let files: Vec<(Vec<u8>, String)> = wordcraft_docx::embedded_fonts(doc)
-        .into_iter()
-        .filter_map(|f| wordcraft_fonts::decode_font_file(&f.data).ok().map(|data| (data, f.name)))
-        .collect();
-    if !files.is_empty() {
-        wordcraft_fonts::FontDb::global().add_document_fonts(files);
+    // Embedded .odttf decoding + FontDb registration freezes the single-threaded wasm32 main thread
+    // for minutes on large documents; skip on wasm32 while keeping passthrough bytes on save.
+    #[cfg(target_arch = "wasm32")]
+    let _ = doc;
+    #[cfg(not(target_arch = "wasm32"))]
+    {
+        let files: Vec<(Vec<u8>, String)> = wordcraft_docx::embedded_fonts(doc)
+            .into_iter()
+            .filter_map(|f| wordcraft_fonts::decode_font_file(&f.data).ok().map(|data| (data, f.name)))
+            .collect();
+        if !files.is_empty() {
+            wordcraft_fonts::FontDb::global().add_document_fonts(files);
+        }
     }
 }
 

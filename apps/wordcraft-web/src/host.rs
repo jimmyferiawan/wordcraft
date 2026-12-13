@@ -110,25 +110,29 @@ impl Bridge {
                 "totalComments": total,
                 "addedComments": added,
             });
-            if let Ok(s) = serde_json::to_string(&payload)
-                && let Ok(val) = js_sys::JSON::parse(&s)
-            {
-                if let Some(window) = web_sys::window()
-                    && let Ok(Some(parent)) = window.parent()
-                    && !std::ptr::eq(&window, &parent)
-                    && let Ok(origin) = window.location().origin()
-                {
-                    let _ = parent.post_message(&val, &origin);
-                } else {
-                    let init = web_sys::CustomEventInit::new();
-                    init.set_detail(&val);
-                    if let Ok(ev) = web_sys::CustomEvent::new_with_event_init_dict("wordcraft:comments-changed", &init) {
-                        let _ = self.canvas.dispatch_event(&ev);
-                    }
-                }
-            }
+            self.post_json("wordcraft:comments-changed", &payload);
         } else {
             *tracker = Some(state);
+        }
+    }
+
+    pub fn post_json(&self, kind: &str, payload: &serde_json::Value) {
+        if let Ok(s) = serde_json::to_string(payload)
+            && let Ok(val) = js_sys::JSON::parse(&s)
+        {
+            if let Some(window) = web_sys::window()
+                && let Ok(Some(parent)) = window.parent()
+                && !std::ptr::eq(&window, &parent)
+                && let Ok(origin) = window.location().origin()
+            {
+                let _ = parent.post_message(&val, &origin);
+            } else {
+                let init = web_sys::CustomEventInit::new();
+                init.set_detail(&val);
+                if let Ok(ev) = web_sys::CustomEvent::new_with_event_init_dict(kind, &init) {
+                    let _ = self.canvas.dispatch_event(&ev);
+                }
+            }
         }
     }
 
@@ -202,12 +206,19 @@ impl Bridge {
             if ev.origin() != expected_origin {
                 return;
             }
-            let Ok(json_str) = js_sys::JSON::stringify(&ev.data()) else { return };
+            let data = ev.data();
+            let Ok(kind_val) = js_sys::Reflect::get(&data, &"type".into()) else { return };
+            let Some(kind) = kind_val.as_string() else { return };
+            if !matches!(
+                kind.as_str(),
+                "wordcraft:configure-ui" | "wordcraft:request-save" | "wordcraft:command" | "wordcraft:set-author" | "wordcraft:set-variables"
+            ) {
+                return;
+            }
+            let Ok(json_str) = js_sys::JSON::stringify(&data) else { return };
             let Some(s) = json_str.as_string() else { return };
             let Ok(val) = serde_json::from_str::<serde_json::Value>(&s) else { return };
-            if let Some(kind) = val.get("type").and_then(|v| v.as_str())
-                && let Some(event) = parse_host_event(kind, &val)
-            {
+            if let Some(event) = parse_host_event(&kind, &val) {
                 queue.borrow_mut().push(event);
                 ctx_msg.request_repaint();
             }
