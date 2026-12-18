@@ -347,6 +347,12 @@ impl WordApp {
             self.session.view.comments_pane = false;
             if let Some(cid) = val.get("id").and_then(Value::as_u64).and_then(|n| u32::try_from(n).ok()) {
                 crate::canvas::select_balloon(self, cid);
+                let empty = self.session.doc.comments.get(&cid).is_some_and(|c| {
+                    self.session.doc.plain_text(wordcraft_doc::StoryRef::Part(c.part)).is_empty()
+                });
+                if empty {
+                    crate::panes::set_comment_draft(self, cid, String::new());
+                }
             }
         }
         self.interrupt_ime_after_replacement(body_epoch, math_session, composing_before);

@@ -135,6 +135,10 @@ pub(crate) fn paste_menu_item(app: &mut WordApp, ui: &mut Ui) {
 /// A row labelled `label` that runs command `id` with `params`; its chord, enabled state and
 /// action come from the command, its wording from the menu (one command id serves several rows).
 fn item(app: &mut WordApp, ui: &mut Ui, label: &str, id: &str, params: Value) {
+    // An action the host hid is left out of the menu, not merely greyed.
+    if !app.ui_config.is_action_enabled(id) {
+        return;
+    }
     // `MenuItem::command`, not `new(..).command(..)`: only the row's own binding shows the command's chord.
     if MenuItem::command(CommandRef::with_params(id, params)).label(tl!(label).to_string()).show(ui).ran && !id.starts_with("ui.") {
         refocus_canvas(app, ui);

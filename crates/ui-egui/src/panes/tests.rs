@@ -27,6 +27,29 @@ fn clipboard_delete_returns_focus_to_the_document() {
     assert!(h.state().session.clip_history.items().is_empty(), "the item was deleted");
 }
 
+/// review_mode (the iframe): a new comment opens its own text editor, so typing and saving writes
+/// the comment itself rather than a reply under an empty comment.
+#[test]
+fn review_mode_new_comment_starts_editing_its_own_text() {
+    let mut app = crate::WordApp::new(
+        wordcraft_engine::Session::new(wordcraft_doc::Document::from_text("Alpha beta")),
+        crate::Services::default(),
+    );
+    app.ui_config.review_mode = true;
+    app.run("select.text", serde_json::json!({"text": "Alpha"})).unwrap();
+    let id = app.run("review.newComment", serde_json::json!({})).unwrap()["id"].as_u64().unwrap() as u32;
+    assert!(!app.session.view.comments_pane);
+    assert_eq!(app.canvas.selected_balloon(), Some(id));
+    assert_eq!(app.canvas.comment_draft_id, Some(id), "typing edits the new comment itself");
+    assert_eq!(app.canvas.comments.editing.as_ref().map(|(_, index, _)| *index), Some(0));
+
+    crate::panes::set_comment_draft(&mut app, id, "Catatan".to_owned());
+    crate::panes::commit_comment(&mut app, id).unwrap();
+    let c = &app.session.doc.comments[&id];
+    assert_eq!(app.session.doc.plain_text(wordcraft_doc::StoryRef::Part(c.part)).trim(), "Catatan");
+    assert!(app.session.doc.comments.values().all(|c| c.parent.is_none()), "no reply was created");
+}
+
 fn pane_harness(app: crate::WordApp) -> egui_kittest::Harness<'static, crate::WordApp> {
     let mut h = crate::test_harness::builder().with_size(egui::vec2(1440.0, 900.0)).build_ui_state(
         |ui, app: &mut crate::WordApp| {
